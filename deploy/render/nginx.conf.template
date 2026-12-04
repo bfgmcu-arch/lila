@@ -1,0 +1,95 @@
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+
+events {
+  worker_connections 256;
+}
+
+http {
+  include /etc/nginx/mime.types;
+  default_type application/octet-stream;
+  access_log off;
+
+  sendfile on;
+  tcp_nopush on;
+  tcp_nodelay on;
+  keepalive_timeout 65;
+
+  gzip on;
+  gzip_vary on;
+  gzip_min_length 512;
+  gzip_types text/plain text/css application/javascript application/json image/svg+xml font/woff2;
+
+  client_body_temp_path /tmp/nginx_client_body;
+  proxy_temp_path /tmp/nginx_proxy;
+  fastcgi_temp_path /tmp/nginx_fastcgi;
+  uwsgi_temp_path /tmp/nginx_uwsgi;
+  scgi_temp_path /tmp/nginx_scgi;
+
+  map $http_upgrade $connection_upgrade {
+    default upgrade;
+    "" close;
+  }
+
+  map $http_upgrade $backend_port {
+    default 9663;
+    ~*websocket 9664;
+  }
+
+  map $http_x_forwarded_proto $forwarded_proto {
+    default $http_x_forwarded_proto;
+    "" $scheme;
+  }
+
+  server {
+    listen 0.0.0.0:__PORT__;
+
+    # Serve static assets directly from nginx to offload JVM CPU and memory
+    location ~ ^/assets/_[^/]+/(.*)$ {
+      alias /lila/target/universal/stage/public/$1;
+      expires 7d;
+      add_header Cache-Control "public";
+      add_header Service-Worker-Allowed "/";
+      add_header Cross-Origin-Embedder-Policy "require-corp";
+    }
+
+    location ~ ^/assets/(compiled|css|hashed|npm)/(.*)$ {
+      alias /lila/target/universal/stage/public/$1/$2;
+      expires 1y;
+      add_header Cache-Control "public, immutable";
+      add_header Service-Worker-Allowed "/";
+      add_header Cross-Origin-Embedder-Policy "require-corp";
+    }
+
+    location /assets/ {
+      alias /lila/target/universal/stage/public/;
+      expires 7d;
+      add_header Cache-Control "public";
+      add_header Service-Worker-Allowed "/";
+      add_header Cross-Origin-Embedder-Policy "require-corp";
+    }
+
+    location = /502.html {
+      root /opt/render-static;
+      internal;
+    }
+
+    location / {
+      proxy_pass http://127.0.0.1:$backend_port;
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection $connection_upgrade;
+      proxy_set_header Host __LILA_DOMAIN__;
+      proxy_set_header Origin __LILA_URL__;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $forwarded_proto;
+      proxy_read_timeout 86400s;
+      proxy_send_timeout 86400s;
+      proxy_connect_timeout 5s;
+
+      error_page 502 504 =502 /502.html;
+    }
+  }
+}

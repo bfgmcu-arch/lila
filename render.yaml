@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: lila
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: PORT
+        value: 8080
+      - key: LILA_SITE_NAME
+        value: Lichess
+      - key: ENABLE_STOCKFISH_AI
+        value: 'true'
+      - key: LILA_BPASS_SECRET
+        generateValue: true
+      - key: PLAY_HTTP_SECRET
+        generateValue: true
+      # Recommended on free tier: set MONGODB_URI (e.g. free MongoDB Atlas M0 cluster) to save ~100 MB RAM
+      # and persist accounts/games across Render free-tier sleep/redeploy cycles.
+      - key: MONGODB_URI
+        sync: false
+      # Optional: set REDIS_URI to offload Redis externally; otherwise embedded Redis uses ~8-32 MB RAM.
+      - key: REDIS_URI
+        sync: false
