@@ -12,6 +12,7 @@ RUN apt-get update \
 
 WORKDIR /lila
 ENV CI=1
+ENV NODE_OPTIONS="--max-old-space-size=1024"
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .node-version ./
 COPY bin/package.json ./bin/
@@ -47,59 +48,16 @@ RUN git clone --depth 1 https://github.com/lichess-org/lila-ws.git /lila-ws
 WORKDIR /lila-ws
 
 RUN printf '%s\n' \
-      '-J-Xms256m' \
-      '-J-XX:MaxRAMPercentage=75.0' \
+      '-J-Xms128m' \
+      '-J-Xmx768m' \
       '-J-Xss2m' \
+      '-J-XX:+UseSerialGC' \
+      '-J-XX:ActiveProcessorCount=2' \
       '-Dsbt.banner=false' > .sbtopts \
     && sbt 'set ThisBuild / semanticdbEnabled := false; stage'
 
 ################################################################################
-# 4. Main lila Scala server build
-################################################################################
-FROM sbt-base AS lila-builder
-
-ARG RENDER_GIT_COMMIT=render
-WORKDIR /lila
-
-COPY build.sbt .sbtopts.default lila.sh ./
-COPY project ./project
-
-RUN printf '%s\n' \
-       '-J-Xms512m' \
-       '-J-XX:MaxRAMPercentage=75.0' \
-       '-J-Xss2m' \
-       '-Dsbt.banner=false' > .sbtopts \
-    && sbt -Depoll=true update
-
-COPY conf ./conf
-COPY translation ./translation
-COPY modules ./modules
-
-RUN cp conf/application.conf.default conf/application.conf \
-    && printf 'app.version.commit = "%s"\napp.version.date = "%s"\n' \
-       "${RENDER_GIT_COMMIT}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > conf/version.conf \
-    && sbt -Depoll=true 'set ThisBuild / semanticdbEnabled := false; api/compile'
-
-COPY app ./app
-
-RUN sbt -Depoll=true 'set ThisBuild / semanticdbEnabled := false; stage'
-
-################################################################################
-# 4b. Single-JVM launcher (lila + lila-ws) build
-################################################################################
-FROM sbt-base AS combined-builder
-
-COPY --from=lila-builder /lila/target/universal/stage/lib /tmp/lila-lib
-COPY --from=ws-builder /lila-ws/target /tmp/ws-target
-COPY deploy/render/LilaCombined.java /tmp/LilaCombined.java
-
-RUN WS_LIB=$(ls -d /tmp/ws-target/universal/stage/lib /tmp/ws-target/out/jvm/*/lila-ws/universal/stage/lib 2>/dev/null | head -n 1) \
-    && mkdir -p /tmp/combined-classes /out \
-    && javac -cp "/tmp/lila-lib/*:$WS_LIB/*" -d /tmp/combined-classes /tmp/LilaCombined.java \
-    && jar cf /out/lila-combined.jar -C /tmp/combined-classes .
-
-################################################################################
-# 5. Pre-seeded MongoDB snapshot (puzzles, sample games, indexes)
+# 4. Pre-seeded MongoDB snapshot (puzzles, sample games, indexes)
 ################################################################################
 FROM mongo:7-jammy AS db-seeder
 
@@ -111,11 +69,68 @@ RUN apt-get update \
 COPY bin/mongodb/indexes.js /tmp/indexes.js
 
 RUN mkdir -p /seeded /var/log/mongodb \
-    && mongod --fork --logpath /var/log/mongodb/seed.log --dbpath /seeded \
+    && mongod --fork --logpath /var/log/mongodb/seed.log --dbpath /seeded --wiredTigerCacheSizeGB 0.25 \
     && mongorestore --quiet --db lichess /lila-db-seed/dump/lichess \
     && mongosh --quiet lichess /tmp/indexes.js \
     && mongod --shutdown --dbpath /seeded \
     && rm -rf /lila-db-seed /tmp/indexes.js /var/log/mongodb/seed.log
+
+################################################################################
+# 5. Main lila Scala server build
+################################################################################
+FROM sbt-base AS lila-builder
+
+ARG RENDER_GIT_COMMIT=render
+WORKDIR /lila
+
+COPY build.sbt .sbtopts.default lila.sh ./
+COPY project ./project
+
+RUN printf '%s\n' \
+       '-J-Xms256m' \
+       '-J-Xmx1024m' \
+       '-J-Xss2m' \
+       '-J-XX:+UseG1GC' \
+       '-J-XX:ActiveProcessorCount=2' \
+       '-Dsbt.banner=false' > .sbtopts \
+    && sbt -Depoll=true update
+
+COPY conf ./conf
+COPY translation ./translation
+COPY modules ./modules
+
+RUN --mount=type=bind,from=ws-builder,source=/lila-ws/LICENSE,target=/tmp/.ws-done \
+    --mount=type=bind,from=ui-builder,source=/lila/.node-version,target=/tmp/.ui-done \
+    --mount=type=bind,from=db-seeder,source=/seeded/WiredTiger.wt,target=/tmp/.db-done \
+    printf '%s\n' \
+       '-J-Xms512m' \
+       '-J-Xmx3072m' \
+       '-J-Xss2m' \
+       '-J-XX:+UseG1GC' \
+       '-J-XX:ActiveProcessorCount=2' \
+       '-Dsbt.banner=false' > .sbtopts \
+    && cp conf/application.conf.default conf/application.conf \
+    && printf 'app.version.commit = "%s"\napp.version.date = "%s"\n' \
+       "${RENDER_GIT_COMMIT}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > conf/version.conf \
+    && sbt -Depoll=true 'set ThisBuild / semanticdbEnabled := false; api/compile'
+
+COPY app ./app
+
+RUN sbt -Depoll=true 'set ThisBuild / semanticdbEnabled := false; stage'
+
+################################################################################
+# 5b. Single-JVM launcher (lila + lila-ws) build
+################################################################################
+FROM sbt-base AS combined-builder
+
+COPY --from=lila-builder /lila/target/universal/stage/lib /tmp/lila-lib
+COPY --from=ws-builder /lila-ws/target /tmp/ws-target
+COPY deploy/render/LilaCombined.java /tmp/LilaCombined.java
+
+RUN WS_LIB=$(ls -d /tmp/ws-target/universal/stage/lib /tmp/ws-target/out/jvm/*/lila-ws/universal/stage/lib 2>/dev/null | head -n 1) \
+    && mkdir -p /tmp/combined-classes /out \
+    && javac -cp "/tmp/lila-lib/*:$WS_LIB/*" -d /tmp/combined-classes /tmp/LilaCombined.java \
+    && jar cf /out/lila-combined.jar -C /tmp/combined-classes .
 
 ################################################################################
 # 6. Final runtime image (lightweight nginx-light + JRE 21 + MongoDB + Redis)
